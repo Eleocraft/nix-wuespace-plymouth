@@ -1,19 +1,62 @@
 # WüSpace Plymouth Boot Theme
 # Script Plugin Implementation
 
-# Fallback flat gradient, also covers any area background.png does not reach
-# (e.g. secondary monitors): BG1 #1E1E2E -> BG2 #182D4A
+# Fallback flat gradient, drawn wherever no sprite covers the screen:
+# BG1 #1E1E2E -> BG2 #182D4A
 Window.SetBackgroundTopColor(0.1177, 0.1177, 0.1804);
 Window.SetBackgroundBottomColor(0.0941, 0.1765, 0.2902);
 
-screen_width = Window.GetWidth();
-screen_height = Window.GetHeight();
+# --- Multi-display geometry ---
+#
+# The script plugin draws every sprite on every display through one shared
+# coordinate space (the "canvas"). The canvas is as wide as the widest display
+# and as tall as the tallest one, and each display shows a centered window of
+# it with its own size. Window.GetWidth()/GetHeight() return the canvas size.
+#
+# Consequences:
+#  * The canvas center is the center of every display, so centered things
+#    are fine, but anything placed near the canvas edge (e.g. the message
+#    line) is off screen on a smaller display. The area visible on all
+#    displays is the centered min_width x min_height box ("safe" area).
+#  * Displays are often added after this script has run (simpledrm -> GPU
+#    driver handover, external monitors coming up late). That changes the
+#    canvas and the offset of every display, so all positions have to be
+#    recomputed whenever the geometry changes, not just once at startup.
 
-# Diagonal gradient background, pre-rendered in Oklab at build time and scaled
-# to this display. Sits below every other sprite (logo is Z=10, dialogs Z=20).
 background_image = Image("background.png");
-background_sprite = Sprite(background_image.Scale(screen_width, screen_height));
-background_sprite.SetPosition(0, 0, -100);
+background_sprite = Sprite();
+background_sprite.SetZ(-100);
+
+screen_width = 0;
+screen_height = 0;
+safe_top = 0;
+safe_height = 0;
+
+fun update_geometry () {
+  canvas_width = Window.GetWidth();
+  canvas_height = Window.GetHeight();
+
+  # Smallest width/height across all displays (GetWidth(i) is null past the end)
+  min_width = canvas_width;
+  min_height = canvas_height;
+  for (d = 0; d < 32; d++) {
+    w = Window.GetWidth(d);
+    h = Window.GetHeight(d);
+    if (!w || !h)
+      break;
+    if (w < min_width)
+      min_width = w;
+    if (h < min_height)
+      min_height = h;
+  }
+
+  global.screen_width = canvas_width;
+  global.screen_height = canvas_height;
+  global.safe_height = min_height;
+  global.safe_top = Math.Int((canvas_height - min_height) / 2);
+}
+
+update_geometry();
 
 # Load static image
 static_image = Image("static.png");
@@ -30,19 +73,28 @@ logo_sprite = Sprite();
 logo_width = progress_images[0].GetWidth();
 logo_height = progress_images[0].GetHeight();
 
-logo_x = (screen_width / 2) - (logo_width / 2);
-logo_y = (screen_height / 2) - (logo_height / 2) - 40;
-
-logo_sprite.SetPosition(logo_x, logo_y, 10);
+logo_x = 0;
+logo_y = 0;
+logo_sprite.SetZ(10);
 logo_sprite.SetImage(progress_images[0]);
 
 # Animation state
 current_mode = "normal";
 current_frame = 0.0;
+# Last dialog/message shown, so layout() can re-place them after a hotplug
+last_prompt_text = "";
+last_bullet_count = 0;
+last_input_text = "";
+msg_img = 0;
 ANIMATION_SPEED = 1.8; # ~2.0s per loop at 50Hz (matching previous speed)
 
 # Refresh callback for animation
 fun refresh_callback () {
+  # Cheap check every frame; catches display hotplug and mode changes even on
+  # Plymouth versions without SetDisplayHotplugFunction.
+  if (Window.GetWidth() != screen_width || Window.GetHeight() != screen_height)
+    layout();
+
   if (current_mode == "normal") {
     frame_index = Math.Int(current_frame) % NUM_FRAMES;
     logo_sprite.SetImage(progress_images[frame_index]);
@@ -80,6 +132,8 @@ bullet_sprites = [];
 
 fun display_password_callback (prompt_text, bullet_count) {
   current_mode = "password";
+  last_prompt_text = prompt_text;
+  last_bullet_count = bullet_count;
   logo_sprite.SetImage(static_image);
 
   if (prompt_text)
@@ -162,6 +216,8 @@ Plymouth.SetDisplayNormalFunction(display_normal_callback);
 # --- Display Question Callback ---
 fun display_question_callback (prompt_text, input_text) {
   current_mode = "question";
+  last_prompt_text = prompt_text;
+  last_input_text = input_text;
   logo_sprite.SetImage(static_image);
 
   text = prompt_text + " " + input_text;
@@ -179,16 +235,50 @@ Plymouth.SetDisplayQuestionFunction(display_question_callback);
 message_sprite = Sprite();
 message_sprite.SetZ(20);
 
+fun place_message () {
+  if (!msg_img)
+    return;
+  msg_x = (screen_width / 2) - (msg_img.GetWidth() / 2);
+  # Bottom of the area visible on every display, not of the (larger) canvas
+  msg_y = safe_top + safe_height - msg_img.GetHeight() - 30;
+  message_sprite.SetPosition(msg_x, msg_y, 20);
+}
+
 fun message_callback (text) {
   msg_img = Image.Text(text, 0.8, 0.8, 0.8, 1.0, "Sans 10");
   message_sprite.SetImage(msg_img);
-  msg_x = (screen_width / 2) - (msg_img.GetWidth() / 2);
-  msg_y = screen_height - msg_img.GetHeight() - 30;
-  message_sprite.SetPosition(msg_x, msg_y, 20);
+  place_message();
   message_sprite.SetOpacity(1.0);
 }
 
 Plymouth.SetMessageFunction(message_callback);
+
+# --- Layout (initial and on every display/geometry change) ---
+fun layout () {
+  update_geometry();
+  if (screen_width <= 0 || screen_height <= 0)
+    return;
+
+  # Cover the whole canvas so no display shows the fallback gradient
+  if (background_image)
+    background_sprite.SetImage(background_image.Scale(screen_width, screen_height));
+  background_sprite.SetPosition(0, 0, -100);
+
+  global.logo_x = Math.Int((screen_width / 2) - (logo_width / 2));
+  global.logo_y = Math.Int((screen_height / 2) - (logo_height / 2) - 40);
+  logo_sprite.SetPosition(logo_x, logo_y, 10);
+
+  # Re-place whatever dialog is currently shown
+  if (current_mode == "password")
+    display_password_callback(last_prompt_text, last_bullet_count);
+  else if (current_mode == "question")
+    display_question_callback(last_prompt_text, last_input_text);
+
+  place_message();
+}
+
+Plymouth.SetDisplayHotplugFunction(layout);
+layout();
 
 # --- Quit Callback ---
 fun quit_callback () {
